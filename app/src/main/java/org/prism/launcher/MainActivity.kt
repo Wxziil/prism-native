@@ -2,6 +2,7 @@ package org.prism.launcher
 
 import android.app.Activity
 import android.app.ActivityOptions
+import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -11,13 +12,16 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -37,6 +41,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.BaseAdapter
@@ -53,13 +58,70 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 const val MP = -1
 const val WC = -2
 const val ACC = 0xFF4F7CFF.toInt()
 
-class AppItem(val label: String, val pkg: String, val cn: ComponentName, val icon: Drawable)
+class AppItem(val label: String, val pkg: String, val cn: ComponentName, val icon: Bitmap)
+
+// карточка, которая разворачивается из иконки и сворачивается обратно
+class Card(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val iconPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val from = RectF()
+    private val cur = RectF()
+    private val dst = RectF()
+    private var icon: Bitmap? = null
+    private var anim: ValueAnimator? = null
+    private var p = 0f
+
+    fun open(r: Rect, b: Bitmap) {
+        from.set(r); icon = b; visibility = VISIBLE
+        run(0f, 1f, 320) {}
+    }
+
+    fun close() = run(p, 0f, 380) { reset() }
+
+    fun retarget(r: Rect) {
+        anim?.removeAllListeners(); anim?.cancel(); from.set(r); p = 1f; invalidate()
+    }
+
+    fun reset() {
+        anim?.removeAllListeners(); anim?.cancel(); p = 0f; visibility = INVISIBLE
+    }
+
+    private fun run(a: Float, b: Float, ms: Long, end: () -> Unit) {
+        anim?.removeAllListeners(); anim?.cancel()
+        anim = ValueAnimator.ofFloat(a, b).apply {
+            duration = ms
+            interpolator = PathInterpolator(.2f, 0f, 0f, 1f)
+            addUpdateListener { p = it.animatedValue as Float; invalidate() }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(an: android.animation.Animator) { end() }
+            })
+            start()
+        }
+    }
+
+    override fun onDraw(c: Canvas) {
+        cur.set(
+            from.left * (1 - p), from.top * (1 - p),
+            from.right + (width - from.right) * p, from.bottom + (height - from.bottom) * p
+        )
+        val radius = 28 * resources.displayMetrics.density
+        paint.color = 0xFF1B1C1F.toInt()
+        paint.alpha = (255 * (p * 5f).coerceAtMost(1f)).toInt()
+        c.drawRoundRect(cur, radius, radius, paint)
+        val b = icon ?: return
+        val half = from.width() / 2f * (1f + .25f * p)
+        dst.set(cur.centerX() - half, cur.centerY() - half, cur.centerX() + half, cur.centerY() + half)
+        iconPaint.alpha = (255 * (1f - p * 1.4f).coerceIn(0f, 1f)).toInt()
+        c.drawBitmap(b, null, dst, iconPaint)
+    }
+}
 
 class Plate(private val fg: Drawable, bg: Int) : Drawable() {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg }
@@ -103,6 +165,12 @@ class MainActivity : Activity() {
     private var y0 = 0f
     private var startT = 0f
     private var vt: VelocityTracker? = null
+    private lateinit var card: Card
+    private var leaving = false
+    private var left = false
+    private val io = Executors.newSingleThreadExecutor()
+    private var iconSize = 56
+    private var showLabels = true
 
     private val night: Boolean
         get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -133,16 +201,8 @@ class MainActivity : Activity() {
             setPadding(d(6), d(6), d(6), d(6))
             background = bg(if (night) 0x55000000 else 0x66FFFFFF, d(32).toFloat())
         }
-        val search = TextView(this).apply {
-            text = "Поиск приложений"; textSize = 15f; setTextColor(txt)
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(d(22), 0, d(22), 0)
-            background = bg(surf, d(26).toFloat())
-            setOnClickListener { setOpen(true); input.requestFocus(); kb(true) }
-        }
         col.addView(desk, LinearLayout.LayoutParams(MP, 0, 1f))
-        col.addView(dock, LinearLayout.LayoutParams(MP, WC).apply { setMargins(d(12), 0, d(12), d(10)) })
-        col.addView(search, LinearLayout.LayoutParams(MP, d(52)).apply { setMargins(d(12), 0, d(12), d(8)) })
+        col.addView(dock, LinearLayout.LayoutParams(MP, WC).apply { setMargins(d(12), 0, d(12), d(12)) })
         home.addView(col, FrameLayout.LayoutParams(MP, MP))
         home.setOnLongClickListener { longMenu(); true }
         root.addView(home, FrameLayout.LayoutParams(MP, MP))
@@ -176,6 +236,8 @@ class MainActivity : Activity() {
         drawer.addView(input, LinearLayout.LayoutParams(MP, d(52)).apply { setMargins(0, 0, 0, d(4)) })
         drawer.addView(grid, LinearLayout.LayoutParams(MP, 0, 1f))
         root.addView(drawer, FrameLayout.LayoutParams(MP, MP))
+        card = Card(this).apply { visibility = View.INVISIBLE }
+        root.addView(card, FrameLayout.LayoutParams(MP, MP))
         setContentView(root)
 
         root.addOnLayoutChangeListener { _, _, t, _, b, _, _, _, _ ->
@@ -188,26 +250,36 @@ class MainActivity : Activity() {
             ins
         }
         registerReceiver(object : BroadcastReceiver() {
-            override fun onReceive(c: Context?, i: Intent?) { load(); refresh() }
+            override fun onReceive(c: Context?, i: Intent?) { reload() }
         }, IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED); addAction(Intent.ACTION_PACKAGE_REMOVED)
             addAction(Intent.ACTION_PACKAGE_REPLACED); addDataScheme("package")
         })
-        load()
-        refresh()
+        reload()
     }
 
     // ───── данные ─────
-    private fun load() {
+    private fun reload() {
+        io.execute {
+            val list = load()
+            runOnUiThread { apps = list; defaultDock(); refresh() }
+        }
+    }
+
+    private fun load(): List<AppItem> {
         val pm = packageManager
         val q = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        apps = pm.queryIntentActivities(q, 0)
+        return pm.queryIntentActivities(q, 0)
             .filter { it.activityInfo.packageName != packageName }
             .map {
                 AppItem(it.loadLabel(pm).toString(), it.activityInfo.packageName,
-                    ComponentName(it.activityInfo.packageName, it.activityInfo.name), it.loadIcon(pm))
+                    ComponentName(it.activityInfo.packageName, it.activityInfo.name), render(it.loadIcon(pm)))
             }
             .distinctBy { it.pkg }.sortedBy { it.label.lowercase() }
+    }
+
+    private fun defaultDock() {
+        val pm = packageManager
         if (!sp.contains("dock")) {
             val probes = listOf(
                 Intent(Intent.ACTION_DIAL), Intent(Intent.ACTION_VIEW, Uri.parse("sms:")),
@@ -220,8 +292,17 @@ class MainActivity : Activity() {
     }
 
     // ───── иконки ─────
-    private fun iconFor(a: AppItem): Drawable {
-        val base = a.icon.constantState?.newDrawable(resources)?.mutate() ?: a.icon
+    private fun render(icon: Drawable): Bitmap {
+        val s = d(72)
+        val b = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+        val dr = themed(icon)
+        dr.setBounds(0, 0, s, s)
+        dr.draw(Canvas(b))
+        b.prepareToDraw()
+        return b
+    }
+
+    private fun themed(base: Drawable): Drawable {
         if (sp.getBoolean("themed", false) && Build.VERSION.SDK_INT >= 33 && base is AdaptiveIconDrawable) {
             val m = base.monochrome
             if (m != null) {
@@ -244,6 +325,8 @@ class MainActivity : Activity() {
         v.addView(TextView(this).apply {
             textSize = 11f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER
         })
+        v.setOnClickListener { (v.tag as? AppItem)?.let { launch(it, v) } }
+        v.setOnLongClickListener { (v.tag as? AppItem)?.let { menu(it, v) }; true }
         v.setOnTouchListener { x, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> x.animate().scaleX(.88f).scaleY(.88f).setDuration(90)
@@ -260,21 +343,24 @@ class MainActivity : Activity() {
         val g = v as LinearLayout
         val iv = g.getChildAt(0) as ImageView
         val tv = g.getChildAt(1) as TextView
-        iv.setImageDrawable(iconFor(a))
-        iv.layoutParams = LinearLayout.LayoutParams(d(size), d(size))
+        g.tag = a
+        iv.setImageDrawable(BitmapDrawable(resources, a.icon))
+        if (iv.layoutParams.width != d(size)) {
+            iv.layoutParams = LinearLayout.LayoutParams(d(size), d(size))
+            tv.layoutParams = LinearLayout.LayoutParams(d(size + 16), WC).apply { topMargin = d(4) }
+        }
         tv.text = a.label
         tv.visibility = if (label) View.VISIBLE else View.GONE
-        tv.layoutParams = LinearLayout.LayoutParams(d(size + 16), WC).apply { topMargin = d(4) }
         if (onWall) { tv.setTextColor(Color.WHITE); tv.setShadowLayer(5f, 0f, 1f, 0xAA000000.toInt()) }
-        else { tv.setTextColor(if (night) 0xFFE6E0E9.toInt() else 0xFF1D1B20.toInt()); tv.setShadowLayer(0f, 0f, 0f, 0) }
-        v.setOnClickListener { launch(a, v) }
-        v.setOnLongClickListener { menu(a, v); true }
+        else tv.setTextColor(if (night) 0xFFE6E0E9.toInt() else 0xFF1D1B20.toInt())
     }
 
     private fun refresh() {
         val by = apps.associateBy { it.pkg }
-        val size = sp.getInt("size", 56)
-        val lab = sp.getBoolean("labels", true)
+        iconSize = sp.getInt("size", 56)
+        showLabels = sp.getBoolean("labels", true)
+        val size = iconSize
+        val lab = showLabels
         desk.removeAllViews()
         for (a in lst("home").mapNotNull { by[it] }) {
             val v = cell(); bind(v, a, lab, size, true)
@@ -303,21 +389,51 @@ class MainActivity : Activity() {
         override fun getItemId(p: Int) = p.toLong()
         override fun getView(p: Int, cv: View?, parent: ViewGroup): View {
             val v = cv ?: cell()
-            bind(v, items[p], true, sp.getInt("size", 56), false)
+            bind(v, items[p], true, iconSize, false)
             return v
         }
     }
 
     // ───── действия ─────
     private fun launch(a: AppItem, v: View) {
+        if (leaving) return
         val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(a.cn)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        try {
-            startActivity(i, ActivityOptions.makeScaleUpAnimation(v, 0, 0, v.width, v.height).toBundle())
-        } catch (e: Exception) {
-            Toast.makeText(this, "Не удалось запустить", Toast.LENGTH_SHORT).show()
+        val iv = (v as? LinearLayout)?.getChildAt(0) ?: v
+        val r = Rect()
+        iv.getGlobalVisibleRect(r)
+        leaving = true
+        left = false
+        card.open(r, a.icon)
+        card.postDelayed({
+            try {
+                startActivity(i, ActivityOptions.makeCustomAnimation(this, android.R.anim.fade_in, 0).toBundle())
+                // если приложение так и не открылось, убрать карточку
+                card.postDelayed({ if (leaving && !left) { leaving = false; card.close() } }, 2000)
+            } catch (e: Exception) {
+                leaving = false
+                card.close()
+                Toast.makeText(this, "Не удалось запустить", Toast.LENGTH_SHORT).show()
+            }
+        }, 180)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!leaving) return
+        left = true
+        if (open) {
+            // из списка приложений сворачиваемся в центр экрана
+            setOpen(false, false)
+            val x = root.width / 2
+            val y = root.height / 2
+            card.retarget(Rect(x - d(28), y - d(28), x + d(28), y + d(28)))
         }
-        if (open) v.postDelayed({ setOpen(false, false) }, 350)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (leaving && left) { leaving = false; card.close() }
     }
 
     private fun menu(a: AppItem, v: View) {
@@ -368,7 +484,7 @@ class MainActivity : Activity() {
         c.addView(Switch(this).apply {
             text = "Тематические иконки (Android 13+)"; isChecked = sp.getBoolean("themed", false)
             setPadding(0, d(10), 0, d(10))
-            setOnCheckedChangeListener { _, ch -> sp.edit().putBoolean("themed", ch).apply(); refresh() }
+            setOnCheckedChangeListener { _, ch -> sp.edit().putBoolean("themed", ch).apply(); reload() }
         })
         c.addView(title("Цвет иконок"))
         val row = LinearLayout(this)
@@ -376,7 +492,7 @@ class MainActivity : Activity() {
             0xFF2E7D32.toInt(), 0xFF00897B.toInt(), 0xFFC2185B.toInt(), 0xFF795548.toInt())) {
             val b = View(this)
             b.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(col) }
-            b.setOnClickListener { sp.edit().putInt("accent", col).apply(); refresh() }
+            b.setOnClickListener { sp.edit().putInt("accent", col).apply(); reload() }
             row.addView(b, LinearLayout.LayoutParams(d(36), d(36)).apply { rightMargin = d(8) })
         }
         c.addView(HorizontalScrollView(this).apply { addView(row) })
@@ -396,6 +512,9 @@ class MainActivity : Activity() {
         home.alpha = 1f - p
         home.scaleX = 1f - .08f * p
         home.scaleY = 1f - .08f * p
+        val layer = if (p > 0f && p < 1f) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_NONE
+        if (home.layerType != layer) home.setLayerType(layer, null)
+        home.visibility = if (p >= 1f) View.INVISIBLE else View.VISIBLE
         drawer.visibility = if (p <= 0f) View.INVISIBLE else View.VISIBLE
     }
 
@@ -405,8 +524,8 @@ class MainActivity : Activity() {
         val t = if (o) 0f else H
         if (anim) {
             drawer.visibility = View.VISIBLE
-            drawer.animate().translationY(t).setDuration(320)
-                .setInterpolator(DecelerateInterpolator(1.7f)).setUpdateListener { applyProgress() }.start()
+            drawer.animate().translationY(t).setDuration(350)
+                .setInterpolator(PathInterpolator(.05f, .7f, .1f, 1f)).setUpdateListener { applyProgress() }.start()
         } else {
             drawer.animate().cancel(); drawer.translationY = t; applyProgress()
         }
