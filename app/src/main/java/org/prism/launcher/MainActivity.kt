@@ -13,6 +13,11 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Path
+import android.graphics.Shader
+import android.graphics.Typeface
+import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -78,15 +83,21 @@ class Card(context: Context) : View(context) {
     private var anim: ValueAnimator? = null
     private var p = 0f
 
-    fun open(r: Rect, b: Bitmap) {
+    var radius = 0f
+
+    fun open(r: Rect, b: Bitmap, ms: Long, end: () -> Unit) {
         from.set(r); icon = b; visibility = VISIBLE
-        run(0f, 1f, 320) {}
+        run(0f, 1f, ms, end)
     }
 
-    fun close() = run(p, 0f, 380) { reset() }
+    fun close(ms: Long) = run(p, 0f, ms) { reset() }
+
+    fun hold() {
+        anim?.removeAllListeners(); anim?.cancel(); p = 1f; invalidate()
+    }
 
     fun retarget(r: Rect) {
-        anim?.removeAllListeners(); anim?.cancel(); from.set(r); p = 1f; invalidate()
+        from.set(r); hold()
     }
 
     fun reset() {
@@ -95,9 +106,10 @@ class Card(context: Context) : View(context) {
 
     private fun run(a: Float, b: Float, ms: Long, end: () -> Unit) {
         anim?.removeAllListeners(); anim?.cancel()
+        p = a
         anim = ValueAnimator.ofFloat(a, b).apply {
             duration = ms
-            interpolator = PathInterpolator(.2f, 0f, 0f, 1f)
+            interpolator = PathInterpolator(.3f, 0f, .1f, 1f)
             addUpdateListener { p = it.animatedValue as Float; invalidate() }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(an: android.animation.Animator) { end() }
@@ -111,31 +123,15 @@ class Card(context: Context) : View(context) {
             from.left * (1 - p), from.top * (1 - p),
             from.right + (width - from.right) * p, from.bottom + (height - from.bottom) * p
         )
-        val radius = 28 * resources.displayMetrics.density
         paint.color = 0xFF1B1C1F.toInt()
         paint.alpha = (255 * (p * 5f).coerceAtMost(1f)).toInt()
         c.drawRoundRect(cur, radius, radius, paint)
         val b = icon ?: return
-        val half = from.width() / 2f * (1f + .25f * p)
+        val half = from.width() / 2f * (1f + .6f * (p * 2f).coerceAtMost(1f))
         dst.set(cur.centerX() - half, cur.centerY() - half, cur.centerX() + half, cur.centerY() + half)
-        iconPaint.alpha = (255 * (1f - p * 1.4f).coerceIn(0f, 1f)).toInt()
+        iconPaint.alpha = (255 * ((.8f - p) / .45f).coerceIn(0f, 1f)).toInt()
         c.drawBitmap(b, null, dst, iconPaint)
     }
-}
-
-class Plate(private val fg: Drawable, bg: Int) : Drawable() {
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg }
-    override fun draw(c: Canvas) {
-        val b = bounds
-        c.drawRoundRect(RectF(b), b.width() * .36f, b.height() * .36f, p)
-        val i = -(b.width() * .25f).toInt()
-        fg.setBounds(b.left + i, b.top + i, b.right - i, b.bottom - i)
-        fg.draw(c)
-    }
-    override fun setAlpha(a: Int) {}
-    override fun setColorFilter(f: ColorFilter?) {}
-    @Suppress("OVERRIDE_DEPRECATION")
-    override fun getOpacity() = PixelFormat.TRANSLUCENT
 }
 
 fun blend(c: Int, t: Int, f: Float): Int = Color.rgb(
@@ -170,6 +166,13 @@ class MainActivity : Activity() {
     private var left = false
     private val io = Executors.newSingleThreadExecutor()
     private var iconSize = 56
+    private var drawerSize = 56
+    private var pending: Runnable? = null
+    private var page: View? = null
+    private var pageName = ""
+    private var preview: LinearLayout? = null
+    private val closeCard = Runnable { card.close(ms()) }
+    private val notOpened = Runnable { if (leaving && !left) { leaving = false; card.close(ms()) } }
     private var showLabels = true
 
     private val night: Boolean
@@ -262,7 +265,7 @@ class MainActivity : Activity() {
     private fun reload() {
         io.execute {
             val list = load()
-            runOnUiThread { apps = list; defaultDock(); refresh() }
+            runOnUiThread { apps = list; defaultDock(); refresh(); fillPreview() }
         }
     }
 
@@ -292,28 +295,64 @@ class MainActivity : Activity() {
     }
 
     // ───── иконки ─────
-    private fun render(icon: Drawable): Bitmap {
-        val s = d(72)
-        val b = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
-        val dr = themed(icon)
-        dr.setBounds(0, 0, s, s)
-        dr.draw(Canvas(b))
-        b.prepareToDraw()
-        return b
+    private fun shapePath(kind: Int, s: Float): Path {
+        val path = Path()
+        val r = RectF(0f, 0f, s, s)
+        when (kind) {
+            1 -> path.addOval(r, Path.Direction.CW)
+            2 -> {
+                path.moveTo(s / 2, 0f)
+                path.cubicTo(s * .93f, 0f, s, s * .07f, s, s / 2)
+                path.cubicTo(s, s * .93f, s * .93f, s, s / 2, s)
+                path.cubicTo(s * .07f, s, 0f, s * .93f, 0f, s / 2)
+                path.cubicTo(0f, s * .07f, s * .07f, 0f, s / 2, 0f)
+                path.close()
+            }
+            4 -> path.addRoundRect(r, s * .08f, s * .08f, Path.Direction.CW)
+            5 -> {
+                val a = s / 2
+                val b = s * .12f
+                path.addRoundRect(r, floatArrayOf(a, a, a, a, b, b, a, a), Path.Direction.CW)
+            }
+            else -> path.addRoundRect(r, s * .3f, s * .3f, Path.Direction.CW)
+        }
+        return path
     }
 
-    private fun themed(base: Drawable): Drawable {
-        if (sp.getBoolean("themed", false) && Build.VERSION.SDK_INT >= 33 && base is AdaptiveIconDrawable) {
-            val m = base.monochrome
-            if (m != null) {
-                val acc = sp.getInt("accent", ACC)
-                val plate = if (night) blend(acc, Color.BLACK, .6f) else blend(acc, Color.WHITE, .8f)
-                val fg = if (night) blend(acc, Color.WHITE, .65f) else blend(acc, Color.BLACK, .55f)
-                val mm = m.mutate(); mm.setTint(fg)
-                return Plate(mm, plate)
+    private fun render(icon: Drawable): Bitmap {
+        val s = d(80)
+        val out = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val shape = sp.getInt("shape", 0)
+        val mono = if (sp.getBoolean("themed", false) && Build.VERSION.SDK_INT >= 33 && icon is AdaptiveIconDrawable)
+            icon.monochrome else null
+        if (icon !is AdaptiveIconDrawable || (mono == null && shape == 0)) {
+            icon.setBounds(0, 0, s, s)
+            icon.draw(canvas)
+        } else {
+            val src = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+            val sc = Canvas(src)
+            val i = -(s * .25f).toInt()
+            fun layer(dr: Drawable?) {
+                dr?.setBounds(i, i, s - i, s - i)
+                dr?.draw(sc)
             }
+            if (mono != null) {
+                val acc = sp.getInt("accent", ACC)
+                sc.drawColor(if (night) blend(acc, Color.BLACK, .6f) else blend(acc, Color.WHITE, .8f))
+                val fg = mono.mutate()
+                fg.setTint(if (night) blend(acc, Color.WHITE, .65f) else blend(acc, Color.BLACK, .55f))
+                layer(fg)
+            } else {
+                layer(icon.background)
+                layer(icon.foreground)
+            }
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            paint.shader = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            canvas.drawPath(shapePath(shape, s.toFloat()), paint)
         }
-        return base
+        out.prepareToDraw()
+        return out
     }
 
     private fun cell(): LinearLayout {
@@ -359,9 +398,18 @@ class MainActivity : Activity() {
         val by = apps.associateBy { it.pkg }
         iconSize = sp.getInt("size", 56)
         showLabels = sp.getBoolean("labels", true)
-        val size = iconSize
+        val cols = sp.getInt("cols", 4)
+        val dcols = sp.getInt("dcols", 4)
+        val wide = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt()
+        val size = minOf(iconSize, wide / cols - 12)
+        drawerSize = minOf(sp.getInt("dsize", 56), wide / dcols - 12)
+        grid.numColumns = dcols
+        dock.background = if (sp.getBoolean("dockBg", true))
+            bg(Color.argb(sp.getInt("dockDim", 33) * 255 / 100, 0, 0, 0), d(sp.getInt("dockRadius", 32)).toFloat())
+        else null
         val lab = showLabels
         desk.removeAllViews()
+        desk.columnCount = cols
         for (a in lst("home").mapNotNull { by[it] }) {
             val v = cell(); bind(v, a, lab, size, true)
             desk.addView(v, GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f)).apply { width = 0 })
@@ -389,41 +437,81 @@ class MainActivity : Activity() {
         override fun getItemId(p: Int) = p.toLong()
         override fun getView(p: Int, cv: View?, parent: ViewGroup): View {
             val v = cv ?: cell()
-            bind(v, items[p], true, iconSize, false)
+            bind(v, items[p], true, drawerSize, false)
             return v
         }
     }
 
     // ───── действия ─────
+    private fun ms() = 42000L / sp.getInt("speed", 100)
+
+    private fun corner(): Float {
+        if (!sp.getBoolean("corners", true)) return d(12).toFloat()
+        if (Build.VERSION.SDK_INT >= 31) {
+            val c = root.rootWindowInsets?.getRoundedCorner(0)
+            if (c != null) return c.radius.toFloat()
+        }
+        return d(28).toFloat()
+    }
+
     private fun launch(a: AppItem, v: View) {
         if (leaving) return
         val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(a.cn)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        val animated = sp.getBoolean("anim", true) && sp.getBoolean("appAnim", true)
+        fun start() {
+            pending = null
+            try {
+                val o = if (animated) ActivityOptions.makeCustomAnimation(this, android.R.anim.fade_in, 0)
+                    else ActivityOptions.makeScaleUpAnimation(v, 0, 0, v.width, v.height)
+                startActivity(i, o.toBundle())
+                if (animated) card.postDelayed(notOpened, 2000)
+            } catch (e: Exception) {
+                leaving = false
+                card.reset()
+                Toast.makeText(this, "Не удалось запустить", Toast.LENGTH_SHORT).show()
+            }
+        }
+        if (!animated) {
+            start()
+            if (open) v.postDelayed({ setOpen(false, false) }, 350)
+            return
+        }
+        card.removeCallbacks(closeCard)
+        card.removeCallbacks(notOpened)
         val iv = (v as? LinearLayout)?.getChildAt(0) ?: v
         val r = Rect()
         iv.getGlobalVisibleRect(r)
         leaving = true
         left = false
-        card.open(r, a.icon)
-        card.postDelayed({
-            try {
-                startActivity(i, ActivityOptions.makeCustomAnimation(this, android.R.anim.fade_in, 0).toBundle())
-                // если приложение так и не открылось, убрать карточку
-                card.postDelayed({ if (leaving && !left) { leaving = false; card.close() } }, 2000)
-            } catch (e: Exception) {
-                leaving = false
-                card.close()
-                Toast.makeText(this, "Не удалось запустить", Toast.LENGTH_SHORT).show()
-            }
-        }, 180)
+        card.radius = corner()
+        card.open(r, a.icon, ms()) {
+            val next = Runnable { start() }
+            pending = next
+            card.postDelayed(next, sp.getInt("pause", 0).toLong())
+        }
+    }
+
+    // отмена открытия кнопкой «Назад» или «Домой»
+    private fun cancelLaunch(): Boolean {
+        if (!leaving || left) return false
+        pending?.let { card.removeCallbacks(it) }
+        card.removeCallbacks(notOpened)
+        pending = null
+        leaving = false
+        card.close(ms())
+        return true
     }
 
     override fun onStop() {
         super.onStop()
         if (!leaving) return
         left = true
+        card.removeCallbacks(notOpened)
+        pending?.let { card.removeCallbacks(it) }
+        pending = null
+        card.hold()
         if (open) {
-            // из списка приложений сворачиваемся в центр экрана
             setOpen(false, false)
             val x = root.width / 2
             val y = root.height / 2
@@ -433,7 +521,11 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (leaving && left) { leaving = false; card.close() }
+        if (leaving && left) {
+            leaving = false
+            // ждём, пока закончится системная анимация, и только потом сворачиваем
+            card.postDelayed(closeCard, sp.getInt("back", 250).toLong())
+        }
     }
 
     private fun menu(a: AppItem, v: View) {
@@ -459,45 +551,223 @@ class MainActivity : Activity() {
 
     private fun longMenu() {
         AlertDialog.Builder(this).setItems(arrayOf("Настройки", "Обои")) { _, w ->
-            if (w == 0) settings()
+            if (w == 0) showPage("main")
             else startActivity(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Обои"))
         }.show()
     }
 
-    private fun settings() {
-        val c = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(d(24), d(8), d(24), d(8)) }
-        fun title(t: String) = TextView(this).apply { text = t; setPadding(0, d(14), 0, d(4)) }
-        c.addView(title("Размер иконок"))
-        c.addView(SeekBar(this).apply {
-            max = 40; progress = sp.getInt("size", 56) - 40
+    private val sAccent = 0xFFAFC6FF.toInt()
+    private val sOnAccent = 0xFF152E60.toInt()
+    private val sText = 0xFFE3E2E6.toInt()
+    private val sSub = 0xFFA9ABB4.toInt()
+
+    private fun label(t: String, size: Float, color: Int) = TextView(this).apply {
+        text = t; textSize = size; setTextColor(color); typeface = Typeface.MONOSPACE
+    }
+
+    private fun section(c: LinearLayout, t: String) {
+        c.addView(label(t, 13f, sAccent).apply { setPadding(d(8), d(20), 0, d(8)) })
+    }
+
+    private fun box(c: LinearLayout): LinearLayout {
+        val b = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(16), d(14), d(16), d(14))
+            background = bg(0xFF1E1F23.toInt(), d(18).toFloat())
+        }
+        c.addView(b, LinearLayout.LayoutParams(MP, WC).apply { bottomMargin = d(3) })
+        return b
+    }
+
+    private fun row(c: LinearLayout, t: String, sub: String, color: Int, tap: () -> Unit) {
+        val b = box(c)
+        b.addView(label(t, 15f, color))
+        if (sub.isNotEmpty()) b.addView(label(sub, 12f, sSub))
+        b.setOnClickListener { tap() }
+    }
+
+    private fun toggle(c: LinearLayout, t: String, key: String, def: Boolean, after: () -> Unit) {
+        val sw = Switch(this).apply {
+            text = t; textSize = 15f; setTextColor(sText); typeface = Typeface.MONOSPACE
+            isChecked = sp.getBoolean(key, def)
+            val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+            thumbTintList = ColorStateList(states, intArrayOf(sAccent, sSub))
+            trackTintList = ColorStateList(states, intArrayOf(sAccent, sSub))
+            setOnCheckedChangeListener { _, on -> sp.edit().putBoolean(key, on).apply(); after() }
+        }
+        box(c).addView(sw, LinearLayout.LayoutParams(MP, WC))
+    }
+
+    private fun slider(c: LinearLayout, t: String, key: String, lo: Int, hi: Int, def: Int, unit: String) {
+        val b = box(c)
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val value = label("${sp.getInt(key, def)} $unit", 12f, sAccent).apply {
+            setPadding(d(10), d(4), d(10), d(4))
+            background = bg(0xFF2C3B5E.toInt(), d(12).toFloat())
+        }
+        head.addView(label(t, 15f, sText), LinearLayout.LayoutParams(0, WC, 1f))
+        head.addView(value)
+        b.addView(head)
+        b.addView(SeekBar(this).apply {
+            max = hi - lo
+            progress = sp.getInt(key, def) - lo
+            progressTintList = ColorStateList.valueOf(sAccent)
+            thumbTintList = ColorStateList.valueOf(sAccent)
+            setPadding(d(8), d(12), d(8), d(4))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { sp.edit().putInt("size", p + 40).apply(); refresh() }
+                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { value.text = "${p + lo} $unit" }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {
+                    sp.edit().putInt(key, progress + lo).apply(); refresh()
+                }
             })
         })
-        c.addView(Switch(this).apply {
-            text = "Подписи под иконками"; isChecked = sp.getBoolean("labels", true)
-            setPadding(0, d(10), 0, d(10))
-            setOnCheckedChangeListener { _, ch -> sp.edit().putBoolean("labels", ch).apply(); refresh() }
-        })
-        c.addView(Switch(this).apply {
-            text = "Тематические иконки (Android 13+)"; isChecked = sp.getBoolean("themed", false)
-            setPadding(0, d(10), 0, d(10))
-            setOnCheckedChangeListener { _, ch -> sp.edit().putBoolean("themed", ch).apply(); reload() }
-        })
-        c.addView(title("Цвет иконок"))
-        val row = LinearLayout(this)
-        for (col in intArrayOf(ACC, 0xFF6750A4.toInt(), 0xFFB3261E.toInt(), 0xFFE8710A.toInt(),
-            0xFF2E7D32.toInt(), 0xFF00897B.toInt(), 0xFFC2185B.toInt(), 0xFF795548.toInt())) {
-            val b = View(this)
-            b.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(col) }
-            b.setOnClickListener { sp.edit().putInt("accent", col).apply(); reload() }
-            row.addView(b, LinearLayout.LayoutParams(d(36), d(36)).apply { rightMargin = d(8) })
+    }
+
+    private fun chips(c: LinearLayout, t: String, names: List<String>, selected: Int, pick: (Int) -> Unit) {
+        val b = box(c)
+        b.addView(label(t, 15f, sText).apply { setPadding(0, 0, 0, d(8)) })
+        val all = mutableListOf<TextView>()
+        fun paint(sel: Int) {
+            all.forEachIndexed { n, v ->
+                v.setTextColor(if (n == sel) sOnAccent else sText)
+                v.background = bg(if (n == sel) sAccent else 0xFF2C2E33.toInt(), d(16).toFloat())
+            }
         }
-        c.addView(HorizontalScrollView(this).apply { addView(row) })
-        AlertDialog.Builder(this).setTitle("Настройки").setView(ScrollView(this).apply { addView(c) })
-            .setPositiveButton("Готово", null).show()
+        var line = LinearLayout(this)
+        names.forEachIndexed { n, name ->
+            if (n % 3 == 0) { line = LinearLayout(this); b.addView(line) }
+            val chip = label(name, 13f, sText).apply {
+                gravity = Gravity.CENTER; maxLines = 1
+                setPadding(d(6), d(9), d(6), d(9))
+                setOnClickListener { paint(n); pick(n) }
+            }
+            all.add(chip)
+            line.addView(chip, LinearLayout.LayoutParams(0, WC, 1f).apply { setMargins(d(2), d(2), d(2), d(2)) })
+        }
+        paint(selected)
+    }
+
+    private fun fillPreview() {
+        val box = preview ?: return
+        box.removeAllViews()
+        for (a in apps.take(5)) {
+            val iv = ImageView(this)
+            iv.setImageDrawable(BitmapDrawable(resources, a.icon))
+            box.addView(iv, LinearLayout.LayoutParams(0, d(44), 1f))
+        }
+    }
+
+    private fun confirm(question: String, yes: () -> Unit) {
+        AlertDialog.Builder(this).setMessage(question)
+            .setPositiveButton("Да") { _, _ -> yes() }
+            .setNegativeButton("Отмена", null).show()
+    }
+
+    private fun closePage() {
+        page?.let { root.removeView(it) }
+        page = null
+        preview = null
+        pageName = ""
+    }
+
+    private fun back() {
+        if (pageName == "main") closePage() else showPage("main")
+    }
+
+    private fun showPage(name: String) {
+        closePage()
+        pageName = name
+        val c = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(d(14), d(8), d(14), d(24))
+        }
+        c.addView(label("←", 20f, sText).apply {
+            gravity = Gravity.CENTER
+            background = bg(0xFF2C3B5E.toInt(), d(22).toFloat())
+            setOnClickListener { back() }
+        }, LinearLayout.LayoutParams(d(44), d(44)))
+        val heading = when (name) {
+            "icons" -> "Иконки"
+            "anim" -> "Анимации"
+            "home" -> "Главный экран"
+            else -> "Настройки"
+        }
+        c.addView(label(heading, 26f, sText).apply { setPadding(d(8), d(24), 0, d(12)) })
+
+        when (name) {
+            "icons" -> {
+                val pv = box(c)
+                pv.orientation = LinearLayout.HORIZONTAL
+                preview = pv
+                fillPreview()
+                section(c, "Внешний вид")
+                chips(c, "Вид иконок", listOf("Оригинальные", "Тематические"), if (sp.getBoolean("themed", false)) 1 else 0) {
+                    sp.edit().putBoolean("themed", it == 1).apply(); reload()
+                }
+                section(c, "Форма и цвет")
+                chips(c, "Форма иконок", listOf("Системная", "Круг", "Сквиркл", "Скруглённый", "Квадрат", "Капля"), sp.getInt("shape", 0)) {
+                    sp.edit().putInt("shape", it).apply(); reload()
+                }
+                val colors = intArrayOf(ACC, 0xFF6750A4.toInt(), 0xFFB3261E.toInt(), 0xFFE8710A.toInt(), 0xFF2E7D32.toInt(), 0xFFC2185B.toInt())
+                chips(c, "Цвет тематических (Android 13+)", listOf("Синий", "Фиолет", "Красный", "Оранж", "Зелёный", "Розовый"),
+                    colors.indexOf(sp.getInt("accent", ACC))) {
+                    sp.edit().putInt("accent", colors[it]).apply(); reload()
+                }
+                section(c, "Размер")
+                slider(c, "Размер иконок", "size", 40, 80, 56, "dp")
+                slider(c, "В меню приложений", "dsize", 40, 80, 56, "dp")
+                toggle(c, "Подписи под иконками", "labels", true) { refresh() }
+            }
+            "anim" -> {
+                toggle(c, "Анимации", "anim", true) {}
+                section(c, "Открытие и закрытие приложений")
+                toggle(c, "Анимация открытия и закрытия", "appAnim", true) {}
+                slider(c, "Скорость анимации", "speed", 50, 200, 100, "%")
+                slider(c, "Пауза перед открытием", "pause", 0, 1000, 0, "мс")
+                slider(c, "Пауза перед сворачиванием", "back", 0, 600, 250, "мс")
+                toggle(c, "Углы окна как у экрана", "corners", true) {}
+            }
+            "home" -> {
+                section(c, "Сетка")
+                chips(c, "Колонок на главном экране", listOf("4", "5", "6"), sp.getInt("cols", 4) - 4) {
+                    sp.edit().putInt("cols", it + 4).apply(); refresh()
+                }
+                chips(c, "Колонок в списке приложений", listOf("4", "5", "6"), sp.getInt("dcols", 4) - 4) {
+                    sp.edit().putInt("dcols", it + 4).apply(); refresh()
+                }
+                section(c, "Док")
+                toggle(c, "Фон дока", "dockBg", true) { refresh() }
+                slider(c, "Затемнение дока", "dockDim", 0, 80, 33, "%")
+                slider(c, "Скругление углов", "dockRadius", 0, 40, 32, "dp")
+                section(c, "Сброс")
+                row(c, "Сбросить док", "Вернуть иконки дока к исходным", 0xFFFFB4AB.toInt()) {
+                    confirm("Сбросить док?") { sp.edit().remove("dock").apply(); reload() }
+                }
+                row(c, "Очистить главный экран", "Убрать все иконки с рабочего стола", 0xFFFFB4AB.toInt()) {
+                    confirm("Очистить главный экран?") { setLst("home", emptyList()); refresh() }
+                }
+            }
+            else -> {
+                row(c, "Иконки", "Вид, форма, цвет и размер", sText) { showPage("icons") }
+                row(c, "Анимации", "Скорость, паузы, углы", sText) { showPage("anim") }
+                row(c, "Главный экран", "Сетка и док", sText) { showPage("home") }
+                row(c, "Обои", "Выбрать картинку", sText) {
+                    startActivity(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Обои"))
+                }
+            }
+        }
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(0xFF121316.toInt())
+            isClickable = true
+            clipToPadding = false
+            val ins = root.rootWindowInsets
+            setPadding(0, ins?.systemWindowInsetTop ?: 0, 0, ins?.systemWindowInsetBottom ?: 0)
+            addView(c)
+        }
+        page = scroll
+        root.addView(scroll, root.indexOfChild(card), FrameLayout.LayoutParams(MP, MP))
     }
 
     private fun kb(show: Boolean) {
@@ -522,7 +792,7 @@ class MainActivity : Activity() {
         open = o
         if (!o) { input.setText(""); kb(false); grid.setSelection(0) }
         val t = if (o) 0f else H
-        if (anim) {
+        if (anim && sp.getBoolean("anim", true)) {
             drawer.visibility = View.VISIBLE
             drawer.animate().translationY(t).setDuration(350)
                 .setInterpolator(PathInterpolator(.05f, .7f, .1f, 1f)).setUpdateListener { applyProgress() }.start()
@@ -532,6 +802,7 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (page != null) return super.dispatchTouchEvent(e)
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             x0 = e.rawX; y0 = e.rawY; dragging = false
@@ -570,7 +841,15 @@ class MainActivity : Activity() {
     }
 
     @Suppress("OVERRIDE_DEPRECATION")
-    override fun onBackPressed() { if (open) setOpen(false) }
+    override fun onBackPressed() {
+        if (cancelLaunch()) return
+        if (page != null) back() else if (open) setOpen(false)
+    }
 
-    override fun onNewIntent(i: Intent?) { super.onNewIntent(i); if (open) setOpen(false) }
+    override fun onNewIntent(i: Intent?) {
+        super.onNewIntent(i)
+        cancelLaunch()
+        closePage()
+        if (open) setOpen(false)
+    }
 }
